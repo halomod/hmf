@@ -9,6 +9,7 @@ updated.
 """
 
 import warnings
+from collections.abc import Iterator
 from contextlib import suppress
 from functools import update_wrapper
 
@@ -22,6 +23,21 @@ def hidden_loc(obj, name):
     Importantly deals with attributes beginning with an underscore.
     """
     return ("_" + obj.__class__.__name__ + "__" + name).replace("___", "__")
+
+
+def _nested_subframeworks(obj: object, prefix: str = ":") -> Iterator[tuple[object, str]]:
+    """Yield every sub-framework below ``obj`` with the key prefix of its level.
+
+    A sub-framework indexes a quantity ``q`` of the framework holding it under ``":q"``;
+    one nested inside that sub-framework indexes it under ``"::q"``, and so on.
+    """
+    for name in list(getattr(obj, hidden_loc(obj, "subframeworks"), set())):
+        try:
+            fmwork = getattr(obj, hidden_loc(obj, name))
+        except AttributeError:  # deleted, and not created again since
+            continue
+        yield fmwork, prefix
+        yield from _nested_subframeworks(fmwork, prefix + ":")
 
 
 def _clear_quantity_index(self: object, name: str) -> None:
@@ -46,15 +62,13 @@ def _clear_quantity_index(self: object, name: str) -> None:
     with suppress(AttributeError):
         delattr(self, prop)
 
-    for subframework in [
-        getattr(self, s) for s in getattr(self, hidden_loc(self, "subframeworks"), set())
-    ]:
+    for subframework, prefix in _nested_subframeworks(self):
         sub_recalc = getattr(subframework, hidden_loc(subframework, "recalc"))
         sub_recalc_prpa = getattr(subframework, hidden_loc(subframework, "recalc_prop_par"))
         sub_activeq = getattr(subframework, hidden_loc(subframework, "active_q"))
         sub_recalc_papr = getattr(subframework, hidden_loc(subframework, "recalc_par_prop"))
 
-        sub_name = ":" + name
+        sub_name = prefix + name
         sub_activeq.discard(sub_name)
         sub_recalc.pop(sub_name, None)
         sub_recalc_prpa.pop(sub_name, None)
@@ -79,20 +93,36 @@ def _finalize_quantity_index(self: object, name: str, supered: bool) -> None:
 
     recalc[name] = False
 
-    for subframework in [
-        getattr(self, s) for s in getattr(self, hidden_loc(self, "subframeworks"), set())
-    ]:
+    for subframework, prefix in _nested_subframeworks(self):
         sub_recalc_prpa = getattr(subframework, hidden_loc(subframework, "recalc_prop_par"))
         sub_recalc_papr = getattr(subframework, hidden_loc(subframework, "recalc_par_prop"))
         sub_activeq = getattr(subframework, hidden_loc(subframework, "active_q"))
 
-        sub_name = ":" + name
+        sub_name = prefix + name
         if sub_name in sub_recalc_prpa:
             for par in sub_recalc_prpa[sub_name]:
                 sub_recalc_papr[par].add(sub_name)
 
         if sub_name in sub_activeq:
             sub_activeq.remove(sub_name)
+
+
+def _inherit_subframework_index(self: object, name: str, activeq: set) -> None:
+    """Register active quantities as depending on the sub-framework parameters of ``name``.
+
+    This covers sub-frameworks at every nesting level below ``self``.
+    """
+    for subframework, prefix in _nested_subframeworks(self):
+        sub_recalc_prpa = getattr(subframework, hidden_loc(subframework, "recalc_prop_par"))
+        if prefix + name not in sub_recalc_prpa:
+            continue
+
+        sub_recalc = getattr(subframework, hidden_loc(subframework, "recalc"))
+        sub_activeq = getattr(subframework, hidden_loc(subframework, "active_q"))
+        for pr in activeq:
+            sub_activeq.add(prefix + pr)
+            sub_recalc_prpa.setdefault(prefix + pr, set()).update(sub_recalc_prpa[prefix + name])
+            sub_recalc[prefix + pr] = False
 
 
 def cached_quantity(f):
@@ -133,13 +163,11 @@ def cached_quantity(f):
         _recalc = hidden_loc(self, "recalc")
         _recalc_prpa = hidden_loc(self, "recalc_prop_par")
         _activeq = hidden_loc(self, "active_q")
-        _subframeworks = hidden_loc(self, "subframeworks")
 
         # actual objects
         recalc = getattr(self, _recalc)
         recalc_prpa = getattr(self, _recalc_prpa)
         activeq = getattr(self, _activeq)
-        subframeworks = [getattr(self, s) for s in getattr(self, _subframeworks, set())]
 
         # First, if this property has already been indexed,
         # we must ensure all dependent parameters are copied into active indexes,
@@ -154,14 +182,19 @@ def cached_quantity(f):
                         f"Had {list(recalc_prpa.keys())}."
                     ) from e
 
-            # check all quantities for dependence on subframeworks and update their entries
-            for s in subframeworks:
-                if getattr(s, hidden_loc(s, "recalc")).get(":" + name, False):
+            # check all quantities for dependence on subframeworks (at any nesting level)
+            # and update their entries
+            for s, prefix in _nested_subframeworks(self):
+                sub_recalc = getattr(s, hidden_loc(s, "recalc"))
+                if sub_recalc.get(prefix + name, False):
                     recalc[name] = True
-                    getattr(s, hidden_loc(s, "recalc"))[":" + name] = False
+                    sub_recalc[prefix + name] = False
 
         # If this property already in recalc and doesn't need updating, just return.
         if not recalc.get(name, True):
+            # Active quantities reading this one also depend on its sub-frameworks,
+            # even though they never access those sub-frameworks themselves.
+            _inherit_subframework_index(self, name, activeq)
             return getattr(self, prop)
 
         # Otherwise, if it's indexed but stale, drop its old index so that its
@@ -337,8 +370,14 @@ def parameter(kind):
                     # so need to re-index. Clear the whole index (including this
                     # parameter's own list of dependents), so that flipping the switch
                     # again before they are recomputed doesn't try to delete them twice.
+                    # Entries of a parent framework's quantities (":"-prefixed) are
+                    # only marked stale: the parent clears and re-indexes them when it
+                    # recomputes the quantity.
                     for pr in list(getattr(self, recalc_papr)[name]):
-                        _clear_quantity_index(self, pr)
+                        if pr.startswith(":"):
+                            getattr(self, recalc)[pr] = True
+                        else:
+                            _clear_quantity_index(self, pr)
 
                 if not doset and self._validate:
                     warnings.warn(

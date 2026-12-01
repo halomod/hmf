@@ -489,3 +489,149 @@ def test_new_branch_subframework_dependencies_indexed_on_recompute():
     obj.sub.x = 2
     assert obj.q == 2
     assert getattr(obj.sub, hidden_loc(obj.sub, "active_q")) == set()
+
+
+class _ChainedParent(_Parent):
+    @cached_quantity
+    def outer(self):
+        return 10 * self.q
+
+
+@pytest.mark.parametrize("first", ["q", "outer"])
+def test_subframework_dependency_inherited_through_cached_quantity(first: str):
+    """A quantity reaching a sub-framework only through a cached quantity must go stale."""
+    obj = _ChainedParent()
+    getattr(obj, first)  # with "q", ``outer`` reaches ``sub`` only via the cached ``q``
+    assert obj.outer == 60
+
+    obj.sub.a = 5
+    assert obj.outer == 90
+    assert obj.q == 9
+
+    obj.sub.a = 1
+    assert obj.outer == 50
+    assert getattr(obj.sub, hidden_loc(obj.sub, "active_q")) == set()
+
+    obj.p = 4
+    assert obj.outer == 60
+
+
+class _Leaf(Framework):
+    def __init__(self, a: int = 1, flag: bool = False):
+        self._validate = False
+        self.a = a
+        self.flag = flag
+        self._validate = True
+
+    def validate(self):
+        pass
+
+    @parameter("param")
+    def a(self, val):
+        return val
+
+    @parameter("switch")
+    def flag(self, val):
+        return val
+
+    @cached_quantity
+    def lq(self):
+        return self.a * (100 if self.flag else 1)
+
+
+class _Mid(Framework):
+    def __init__(self, m: int = 0):
+        self._validate = False
+        self.m = m
+        self._validate = True
+
+    def validate(self):
+        pass
+
+    @parameter("param")
+    def m(self, val):
+        return val
+
+    @subframework
+    def leaf(self):
+        return _Leaf()
+
+    @cached_quantity
+    def mq(self):
+        return self.m + self.leaf.lq
+
+
+class _Top(Framework):
+    def __init__(self, t: int = 0):
+        self._validate = False
+        self.t = t
+        self._validate = True
+
+    def validate(self):
+        pass
+
+    @parameter("param")
+    def t(self, val):
+        return val
+
+    @subframework
+    def mid(self):
+        return _Mid()
+
+    @cached_quantity
+    def q(self):
+        return self.t + self.mid.mq
+
+    @cached_quantity
+    def outer(self):
+        return 10 * self.q
+
+
+def _top_values(obj: _Top) -> tuple:
+    return obj.outer, obj.q, obj.mid.mq, obj.mid.leaf.lq
+
+
+_TOP_UPDATES = {
+    "t": ({"t": 7}, lambda obj: setattr(obj, "t", 7)),
+    "m": ({"mid_params": {"m": 3}}, lambda obj: setattr(obj.mid, "m", 3)),
+    "a": ({"mid_params": {"leaf_params": {"a": 2}}}, lambda obj: setattr(obj.mid.leaf, "a", 2)),
+    "flag": (
+        {"mid_params": {"leaf_params": {"flag": True}}},
+        lambda obj: setattr(obj.mid.leaf, "flag", True),
+    ),
+}
+
+
+@pytest.mark.parametrize("first", ["outer", "q", "mid.mq", "mid.leaf.lq"])
+@pytest.mark.parametrize("param", list(_TOP_UPDATES))
+@pytest.mark.parametrize("via", ["update", "direct"])
+def test_nested_subframework_update_matrix(first: str, param: str, via: str):
+    """Every access order and update route returns fresh values, at any nesting depth."""
+    kwargs, set_directly = _TOP_UPDATES[param]
+
+    expected = _Top()
+    expected.update(**kwargs)
+    expected = _top_values(expected)
+
+    obj = _Top()
+    obj_attr = obj
+    for attr in first.split("."):
+        obj_attr = getattr(obj_attr, attr)
+    _top_values(obj)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)  # setting a parameter directly
+        if via == "update":
+            obj.update(**kwargs)
+        else:
+            set_directly(obj)
+
+    assert _top_values(obj) == expected
+    for fmwork in (obj, obj.mid, obj.mid.leaf):
+        assert getattr(fmwork, hidden_loc(fmwork, "active_q")) == set()
+
+    # Updating back must invalidate again (the index is rebuilt after a recompute).
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        obj.update(t=0, mid_params={"m": 0, "leaf_params": {"a": 1, "flag": False}})
+    assert _top_values(obj) == _top_values(_Top())
