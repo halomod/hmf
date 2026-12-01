@@ -95,6 +95,20 @@ def _finalize_quantity_index(self: object, name: str, supered: bool) -> None:
             sub_activeq.remove(sub_name)
 
 
+def _inherit_subframework_index(subframework: object, sub_name: str, activeq: set) -> None:
+    """Register the parent's active quantities as depending on ``sub_name``'s parameters."""
+    sub_recalc_prpa = getattr(subframework, hidden_loc(subframework, "recalc_prop_par"))
+    if sub_name not in sub_recalc_prpa:
+        return
+
+    sub_recalc = getattr(subframework, hidden_loc(subframework, "recalc"))
+    sub_activeq = getattr(subframework, hidden_loc(subframework, "active_q"))
+    for pr in activeq:
+        sub_activeq.add(":" + pr)
+        sub_recalc_prpa.setdefault(":" + pr, set()).update(sub_recalc_prpa[sub_name])
+        sub_recalc[":" + pr] = False
+
+
 def cached_quantity(f):
     """
     A robust property caching decorator.
@@ -162,6 +176,10 @@ def cached_quantity(f):
 
         # If this property already in recalc and doesn't need updating, just return.
         if not recalc.get(name, True):
+            # Active quantities reading this one also depend on its sub-frameworks,
+            # even though they never access those sub-frameworks themselves.
+            for s in subframeworks:
+                _inherit_subframework_index(s, ":" + name, activeq)
             return getattr(self, prop)
 
         # Otherwise, if it's indexed but stale, drop its old index so that its

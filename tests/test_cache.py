@@ -489,3 +489,25 @@ def test_new_branch_subframework_dependencies_indexed_on_recompute():
     obj.sub.x = 2
     assert obj.q == 2
     assert getattr(obj.sub, hidden_loc(obj.sub, "active_q")) == set()
+
+
+class _ChainedParent(_Parent):
+    @cached_quantity
+    def outer(self):
+        return 10 * self.q
+
+
+@pytest.mark.parametrize("first", ["q", "outer"])
+def test_subframework_dependency_inherited_through_cached_quantity(first):
+    """A quantity reaching a sub-framework only through a cached quantity must go stale."""
+    obj = _ChainedParent()
+    getattr(obj, first)  # with "q", ``outer`` reaches ``sub`` only via the cached ``q``
+    assert obj.outer == 60
+
+    obj.sub.a = 5
+    assert obj.outer == 90
+    assert obj.q == 9
+
+    obj.sub.a = 1
+    assert obj.outer == 50
+    assert getattr(obj.sub, hidden_loc(obj.sub, "active_q")) == set()
