@@ -712,25 +712,32 @@ class SmoothK(BaseFilter):
 
     _defaults: ClassVar[dict[str, float]] = {"beta": 4.8, "c": 3.3}
 
+    def _steepness_log(self, kr):
+        """Return ``beta * ln(kr)``, which is ``-inf`` at ``kr = 0``."""
+        kr = np.asarray(kr, dtype=float)
+        with np.errstate(divide="ignore"):
+            return self.params["beta"] * np.log(kr)
+
     @override
     def k_space(self, kr):
-        kr = np.asarray(kr, dtype=float)
         # W = 1/(1 + x^beta) = expit(-beta ln x), which avoids overflow for large
         # beta*ln(x) and gives W=1 exactly at x=0.
-        with np.errstate(divide="ignore"):
-            return expit(-self.params["beta"] * np.log(kr))
+        return expit(-self._steepness_log(kr))
 
     @override
     def dw_dlnkr(self, kr):
-        w = self.k_space(kr)
-        return -self.params["beta"] * w * (1 - w)
+        # 1 - W = expit(beta ln x) is evaluated directly rather than as a difference,
+        # which would lose all precision to cancellation where W is close to 1.
+        z = self._steepness_log(kr)
+        return -self.params["beta"] * expit(-z) * expit(z)
 
     @override
     def _window_and_derivative(self, kr):
         if _overrides(self, SmoothK, "k_space", "dw_dlnkr"):
             return super()._window_and_derivative(kr)
-        w = self.k_space(kr)
-        return w, -self.params["beta"] * w * (1 - w)
+        z = self._steepness_log(kr)
+        w = expit(-z)
+        return w, -self.params["beta"] * w * expit(z)
 
     @override
     def real_space(self, R, r):
