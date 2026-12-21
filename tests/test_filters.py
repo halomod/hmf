@@ -441,6 +441,40 @@ class TestSmoothK:
         b = 4.8
         assert np.allclose(cls.dw_dlnkr(x), -b * x**b / (1 + x**b) ** 2, rtol=1e-12)
 
+    @pytest.mark.parametrize("x", np.logspace(-6, 1, 29))
+    def test_small_x_dwdlnkr_matches_exact(self, cls, x):
+        """dW/dlnx stays accurate where W is within rounding error of 1."""
+        b = cls.params["beta"]
+        with mpmath.workdps(50):
+            xm = mpmath.mpf(float(x))
+            dw_exact = float(-b * xm**b / (1 + xm**b) ** 2)
+
+        assert cls.dw_dlnkr(x) == pytest.approx(dw_exact, rel=1e-12, abs=0)
+        # The fused evaluation of W and dW/dlnx must agree.
+        assert cls._window_and_derivative(np.array([x]))[1][0] == pytest.approx(
+            dw_exact, rel=1e-12, abs=0
+        )
+
+    @pytest.mark.parametrize("kc_r", [1e-4, 1e-3, 1e-2])
+    def test_dlnssdlnr_truncated_power_small_r(self, kc_r):
+        r"""For P(k) truncated at k_c, dlnss/dlnR -> -8 beta (k_c R)^beta / (beta + 4).
+
+        With :math:`P = k` for :math:`k < k_c` and zero above, :math:`W \approx 1` and
+        :math:`dW/d\ln x \approx -\beta x^\beta` for :math:`kR \ll 1`, so
+        :math:`d\ln\sigma^2/d\ln R = 2\int (dW/d\ln x) k^4 d\ln k / \int k^4 d\ln k
+        = -8\beta (k_c R)^\beta/(\beta + 4)`, with relative corrections of order
+        :math:`(k_c R)^\beta`.
+        """
+        kc = 2.0
+        k = np.logspace(-8, np.log10(kc), 4001)
+        filt = filters.SmoothK(k, k.copy())
+        beta = filt.params["beta"]
+        r = kc_r / kc
+
+        expected = -8 * beta * kc_r**beta / (beta + 4)
+        assert filt.dlnss_dlnr(r)[0] == pytest.approx(expected, rel=1e-5, abs=0)
+        assert filt.sigma_and_dlnss_dlnr(r)[1][0] == pytest.approx(expected, rel=1e-5, abs=0)
+
     @pytest.mark.parametrize("R", [1.0, 3.0])
     def test_sigma(self, cls, R):
         true = _smoothk_sigma2_powerlaw(4.8, 2, R)
