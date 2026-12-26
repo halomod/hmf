@@ -842,10 +842,12 @@ class MassFunction(transfer.Transfer):
     @cached_quantity
     def how_big(self):
         r"""
-        Expected simulation volume per halo.
+        Size of the simulation box needed to contain a halo.
 
-        Size of simulation volume in which to expect one halo of mass m
-        (with 95% probability), in units :math:`Mpch^{-1}`, with length ``len(m)``.
+        The side length of the cubic volume that contains at least one halo of mass
+        greater than m with 95% probability, in units :math:`Mpc h^{-1}`, with length
+        ``len(m)``. The number of haloes in the volume is taken to be Poisson
+        distributed, with mean ``ngtm`` times the volume.
 
         """
-        return (0.366362 / self.ngtm) ** (1.0 / 3.0)
+        return (-np.log(0.05) / self.ngtm) ** (1.0 / 3.0)
