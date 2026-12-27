@@ -7,7 +7,7 @@ functionality of :mod:`hmf` in an easy-to-use way.
 
 import copy
 import warnings
-from typing import Any, override
+from typing import Any, Self, override
 
 import numpy as np
 from scipy.interpolate import InterpolatedUnivariateSpline as Spline
@@ -19,7 +19,7 @@ from .._internals._cache import (
     hidden_loc,
     parameter,
 )
-from .._internals._framework import get_mdl
+from .._internals._framework import Component, get_mdl
 from ..density_field import transfer
 from ..density_field import transfer_models as tm
 from ..density_field.filters import BaseFilter, SharpKEllipsoid, TopHat
@@ -763,7 +763,7 @@ class MassFunction(transfer.Transfer):
         # Since ngtm may have been extended, we cut it back
         return ngtm[:size]
 
-    def _copy_framework(self, *shared):
+    def _copy_framework(self, *shared: Component) -> Self:
         """A deep copy of this framework that can be made while evaluating a quantity.
 
         Any components in ``shared`` are not copied, but used by both frameworks.

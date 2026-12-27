@@ -8,6 +8,7 @@ for other alternative cosmologies.
 """
 
 import warnings
+from collections.abc import Iterable
 from typing import ClassVar, override
 
 import astropy.units as u
@@ -548,12 +549,12 @@ class MassFunctionWDM(MassFunction, TransferWDM):
         """Model parameters for `alter_model`."""
         return val
 
-    def _cdm_dndm(self, depends_on):
+    def _cdm_dndm(self, depends_on: Iterable[str]) -> np.ndarray:
         """The CDM :attr:`dndm`, from a copy of this framework without WDM suppression.
 
         A copy keeps everything that a subclass overrides. It is kept until one of the
-        parameters ``depends_on``, on which ``dndm`` depends, changes. If that is only z,
-        it is updated, so that its z-independent sigma is not recomputed.
+        parameters ``depends_on``, on which ``dndm`` depends, changes. If that is only z or
+        the WDM mass, it is updated, so that its sigma is not recomputed.
         """
         no_wdm = {
             "wdm_model": _NoSuppression,
@@ -570,7 +571,7 @@ class MassFunctionWDM(MassFunction, TransferWDM):
                 cdm.__dict__.pop(kept, None)
             cdm.update(**no_wdm)
             self._cdm_framework = cdm
-        cdm.update(z=self.z)
+        cdm.update(z=self.z, wdm_mass=self.wdm_mass)
         # Not cdm.dndm, as a subclass's override of dndm applies to the final result.
         return super(MassFunctionWDM, cdm).dndm
 
