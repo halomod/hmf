@@ -107,6 +107,14 @@ def test_sigma8z_matches_input_when_k_range_exceeds_sigma8_fallback_grid():
     assert np.isclose(h.sigma8_z[0], 0.8, rtol=1e-10, atol=0)
 
 
+def test_how_big_contains_a_halo_with_95_percent_probability():
+    """A box of side how_big has no halo above m in 5% of Poisson realisations."""
+    h = MassFunction(transfer_model="EH", Mmin=12, Mmax=15, dlog10m=0.5)
+    expected_number = h.ngtm * h.how_big**3
+    # The Poisson probability of at least one halo. Tolerance: floating-point only.
+    np.testing.assert_allclose(1 - np.exp(-expected_number), 0.95, rtol=1e-10)
+
+
 def test_neff_at_collapse():
     h = MassFunction(Mmin=8, Mmax=18, transfer_model="EH")
     assert np.allclose(h.n_eff_at_collapse, h.n_eff[np.argmin(np.abs(h.nu2 - 1.0))], rtol=0.05)
