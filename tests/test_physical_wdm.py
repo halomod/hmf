@@ -14,6 +14,7 @@ from typing import Any
 import numpy as np
 import pytest
 from astropy.cosmology import FlatLambdaCDM
+from scipy.integrate import trapezoid
 
 from hmf import MassFunction
 from hmf._internals._cache import cached_quantity, parameter
@@ -270,7 +271,7 @@ def test_cdm_relative_recalibration_of_cumulative_hmf(alter: str, mmax: float) -
     recalibrated = getattr(wdm, alter)(m=cdm.m, dndm0=cdm.dndm, wdm=warm.wdm).dndm_alter()
     for quantity, weight in [("ngtm", cdm.m), ("rho_gtm", cdm.m**2)]:
         integral = np.array(
-            [np.trapezoid((recalibrated * weight)[i:], np.log(cdm.m[i:])) for i in (0, 100, 300)]
+            [trapezoid((recalibrated * weight)[i:], np.log(cdm.m[i:])) for i in (0, 100, 300)]
         )
         # Tolerance: the trapezoidal rule at this resolution.
         np.testing.assert_allclose(getattr(warm, quantity)[[0, 100, 300]], integral, rtol=2e-3)
