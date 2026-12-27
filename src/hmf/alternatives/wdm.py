@@ -8,13 +8,14 @@ for other alternative cosmologies.
 """
 
 import warnings
+from collections.abc import Iterable
 from typing import ClassVar, override
 
 import astropy.units as u
 import numpy as np
 
 from .._internals import _references as refs
-from .._internals._cache import cached_quantity, parameter
+from .._internals._cache import cached_quantity, hidden_loc, obj_eq, parameter
 from .._internals._framework import Component, get_mdl, pluggable
 from ..cosmology.cosmo import DEFAULT_COSMOLOGY
 from ..density_field.transfer import Transfer
@@ -283,6 +284,15 @@ class Bode01(_FittedWDM):
         )
 
 
+class _NoSuppression(Viel05, abstract=True):
+    """The CDM limit: no free streaming, so that the transfer function is unity."""
+
+    @property
+    @override
+    def lam_eff_fs(self):
+        return 0.0
+
+
 viel_model = Viel05(mx=1.0)
 
 
@@ -291,7 +301,8 @@ class WDMRecalibrateMF(Component):
     r"""
     Base class for Components that emulate the effect of WDM on the HMF empirically.
 
-    Required method is :meth:`dndm_alter`.
+    Required method is :meth:`dndm_alter`. Set :attr:`relative_to_cdm` to state which
+    HMF the recalibration multiplies.
 
     The recalibrations below depend on the WDM model only through its half-mode
     mass, ``wdm.m_hm``, so they work with any :class:`WDM` model that defines it.
@@ -305,7 +316,8 @@ class WDMRecalibrateMF(Component):
     m : array_like
         Masses at which the HMF is calculated.
     dndm0 : array_like
-        The original HMF at `m`.
+        The HMF to recalibrate, at `m`: that of CDM if :attr:`relative_to_cdm` is True,
+        otherwise that computed from the WDM power spectrum.
     wdm : :class:`WDM` subclass instance
         An instance of :class:`WDM` providing a Warm Dark Matter model.
     \*\*model_parameters : unpack-dict
@@ -314,6 +326,10 @@ class WDMRecalibrateMF(Component):
         class attribute.
     """
 
+    #: Whether the recalibration multiplies the CDM HMF, rather than the HMF computed
+    #: from the WDM power spectrum.
+    relative_to_cdm: ClassVar[bool] = False
+
     def __init__(self, m, dndm0, wdm=viel_model, **model_parameters):
         self.m = m
         self.dndm0 = dndm0
@@ -321,7 +337,7 @@ class WDMRecalibrateMF(Component):
         super().__init__(**model_parameters)
 
     def dndm_alter(self):
-        """Alter the CDM dn/dm to impose WDM modeling."""
+        """Return the recalibrated dn/dm."""
 
 
 class Schneider12_vCDM(WDMRecalibrateMF):
@@ -346,6 +362,8 @@ class Schneider12_vCDM(WDMRecalibrateMF):
     """
 
     references: ClassVar[tuple[str, ...]] = (refs.SCHNEIDER12,)
+
+    relative_to_cdm: ClassVar[bool] = True
 
     _defaults: ClassVar[dict[str, float]] = {"beta": 1.16}
 
@@ -386,7 +404,7 @@ class Schneider12(WDMRecalibrateMF):
 
 class Lovell14(WDMRecalibrateMF):
     r"""
-    Lovell+2014 recalibration of the WDM HMF.
+    Lovell+2014 recalibration of the CDM HMF.
 
     Lovell et al. (2014) used the Bode et al. (2001) functional form with
     :math:`\nu = 1` and the break scale of Bode et al.'s eq. A7 (their eqs 2 and 3),
@@ -398,7 +416,7 @@ class Lovell14(WDMRecalibrateMF):
     m : array_like
         Masses at which the HMF is calculated.
     dndm0 : array_like
-        The original HMF at `m`.
+        The CDM HMF at `m`.
     wdm : :class:`WDM` subclass instance
         An instance of :class:`WDM` providing a Warm Dark Matter model.
     \*\*model_parameters : unpack-dict
@@ -408,6 +426,8 @@ class Lovell14(WDMRecalibrateMF):
     """
 
     references: ClassVar[tuple[str, ...]] = (refs.LOVELL14,)
+
+    relative_to_cdm: ClassVar[bool] = True
 
     _defaults: ClassVar[dict[str, float]] = {"beta": 0.99, "gamma": 2.7}
 
@@ -529,18 +549,51 @@ class MassFunctionWDM(MassFunction, TransferWDM):
         """Model parameters for `alter_model`."""
         return val
 
+    def _cdm_dndm(self, depends_on: Iterable[str]) -> np.ndarray:
+        """The CDM :attr:`dndm`, from a copy of this framework without WDM suppression.
+
+        A copy keeps everything that a subclass overrides. It is kept until one of the
+        parameters ``depends_on``, on which ``dndm`` depends, changes. If that is only z or
+        the WDM mass, it is updated, so that its sigma is not recomputed.
+        """
+        no_wdm = {
+            "wdm_model": _NoSuppression,
+            "wdm_params": {},
+            "alter_model": None,
+            "alter_params": {},
+        }
+        names = set(depends_on) - {"z", "wdm_mass", *no_wdm}
+        cdm = self.__dict__.get("_cdm_framework")
+        if cdm is None or not all(obj_eq(getattr(cdm, n), getattr(self, n)) for n in names):
+            # Share these components, so that a Boltzmann code runs only once.
+            cdm = self._copy_framework(self.transfer, self._sigma_8_transfer, self.growth)
+            for kept in ("_cdm_framework", "_gtm_extension_framework"):
+                cdm.__dict__.pop(kept, None)
+            cdm.update(**no_wdm)
+            self._cdm_framework = cdm
+        cdm.update(z=self.z, wdm_mass=self.wdm_mass)
+        # Not cdm.dndm, as a subclass's override of dndm applies to the final result.
+        return super(MassFunctionWDM, cdm).dndm
+
     @override
     @cached_quantity
     def dndm(self):
         r"""
         The number density of haloes in WDM, ``len=len(m)``.
 
+        If :attr:`alter_model` is set, it recalibrates either the CDM mass function or
+        the one computed from the WDM power spectrum, whichever it was calibrated
+        against (see :attr:`WDMRecalibrateMF.relative_to_cdm`).
+
         Units of :math:`h^4 M_\odot^{-1} Mpc^{-3}`
         """
-        dndm = super().dndm
+        dndm0 = super().dndm
+        if self.alter_model is None:
+            return dndm0
 
-        if self.alter_model is not None:
-            alter = self.alter_model(m=self.m, dndm0=dndm, wdm=self.wdm, **self.alter_params)
-            dndm = alter.dndm_alter()
-
-        return dndm
+        if self.alter_model.relative_to_cdm:
+            # The parameters read so far, by the WDM dndm.
+            depends_on = getattr(self, hidden_loc(self, "recalc_prop_par"))["dndm"]
+            dndm0 = self._cdm_dndm(depends_on)
+        alter = self.alter_model(m=self.m, dndm0=dndm0, wdm=self.wdm, **self.alter_params)
+        return alter.dndm_alter()

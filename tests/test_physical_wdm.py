@@ -9,11 +9,15 @@ particle-temperature form of the break scale in Viel et al. (2005;
 arXiv:astro-ph/0501562v2, eq. 7).
 """
 
+from typing import Any
+
 import numpy as np
 import pytest
 from astropy.cosmology import FlatLambdaCDM
+from scipy.integrate import trapezoid
 
 from hmf import MassFunction
+from hmf._internals._cache import cached_quantity, parameter
 from hmf.alternatives import wdm
 
 MODELS = [wdm.Viel05, wdm.Bode01]
@@ -152,6 +156,153 @@ def test_recalibrations_only_suppress_and_vanish_at_high_mass(model, mf_pair):
     assert np.all(np.diff(factor) > 0)
     # Tolerance: at M = 1e6 M_hm the factor is 1 - O(beta gamma 1e-6) ~ 3e-6.
     assert factor[-1] == pytest.approx(1.0, abs=1e-4)
+
+
+@pytest.mark.parametrize("mx", [0.25, 0.5, 1.0])
+def test_schneider12_recalibrations_agree(mx: float) -> None:
+    """The two fits of Schneider et al. (2012) describe the same simulated haloes.
+
+    Their eq. for n^A_WDM (``Schneider12``) recalibrates the Sheth-Tormen HMF of the WDM
+    power spectrum, and that for n^B_WDM (``Schneider12_vCDM``) recalibrates the CDM HMF.
+    Both were fitted to the same simulations, n^A to well below 5% and n^B slightly worse.
+    """
+    common = {
+        "transfer_model": "EH",
+        "hmf_model": "ST",
+        "disable_mass_conversion": True,
+        "cosmo_model": _SCHNEIDER12_COSMO,
+        "sigma_8": 0.809,
+        "n": 0.963,
+        "wdm_mass": mx,
+        "Mmin": 9,
+        "Mmax": 15,
+        "dlog10m": 0.1,
+    }
+    fit_a = wdm.MassFunctionWDM(alter_model="Schneider12", **common)
+    fit_b = wdm.MassFunctionWDM(alter_model="Schneider12_vCDM", **common)
+    mask = fit_a.m > 0.2 * fit_a.wdm.m_hm
+    assert np.any(fit_a.m[mask] < fit_a.wdm.m_hm)
+    # Tolerance: the fits' quoted accuracy; measured max difference 10%.
+    np.testing.assert_allclose(fit_b.dndm[mask], fit_a.dndm[mask], rtol=0.12)
+
+
+@pytest.mark.parametrize(
+    ("alter", "ratio"),
+    [
+        # Schneider et al. (2012): n_WDM/n_CDM = (1 + M_hm/M)^-1.16.
+        ("Schneider12_vCDM", 2**-1.16),
+        # Lovell et al. (2014): n_WDM/n_CDM = (1 + 2.7 M_hm/M)^-0.99.
+        ("Lovell14", 3.7**-0.99),
+    ],
+)
+def test_cdm_relative_recalibrations_at_half_mode_mass(alter: str, ratio: float) -> None:
+    """At M = M_hm the published n_WDM/n_CDM is a pure number, at any z and m_x."""
+    common = {"transfer_model": "EH", "Mmax": 14, "dlog10m": 0.1}
+    warm = wdm.MassFunctionWDM(alter_model=alter, **common)
+    cdm = MassFunction(**common)
+    for mx, z in [(1.0, 0), (1.0, 2), (3.0, 2)]:
+        warm.update(wdm_mass=mx, z=z)
+        mmin = np.log10(warm.wdm.m_hm)
+        warm.update(Mmin=mmin)
+        cdm.update(Mmin=mmin, z=z)
+        # Tolerance: an exact ratio; floating-point only.
+        assert warm.dndm[0] / cdm.dndm[0] == pytest.approx(ratio, rel=1e-8)
+
+
+@pytest.mark.parametrize("quantity", ["fsigma", "dndm"])
+def test_cdm_relative_recalibration_keeps_subclass_overrides(quantity: str) -> None:
+    """A change to the HMF in a subclass applies to the CDM HMF that is recalibrated."""
+
+    class Boosted(wdm.MassFunctionWDM):
+        def __init__(self, wdm_boost: float = 2.0, **kwargs: Any) -> None:
+            super().__init__(**kwargs)
+            self.wdm_boost = wdm_boost
+
+        @parameter("param")
+        def wdm_boost(self, val: float) -> float:
+            return val
+
+        @cached_quantity
+        def fsigma(self):
+            # Also use a quantity of the WDM model, which must exist in the CDM limit.
+            boost = self.wdm_boost + 0 * self.wdm.m_hm
+            return super().fsigma * (boost if quantity == "fsigma" else 1)
+
+        @cached_quantity
+        def dndm(self):
+            return super().dndm * (self.wdm_boost if quantity == "dndm" else 1)
+
+    kwargs = {"transfer_model": "EH", "alter_model": "Schneider12_vCDM", "Mmin": 9, "Mmax": 15}
+    dndm = wdm.MassFunctionWDM(**kwargs).dndm
+    boosted = Boosted(**kwargs)
+    # Tolerance: an exact ratio; floating-point only.
+    np.testing.assert_allclose(boosted.dndm, 2 * dndm, rtol=1e-12)
+    boosted.update(wdm_boost=3.0)
+    np.testing.assert_allclose(boosted.dndm, 3 * dndm, rtol=1e-12)
+
+
+def test_cdm_relative_recalibration_follows_wdm_mass_in_subclass() -> None:
+    """A subclass override that uses the WDM mass sees its current value."""
+
+    class MassDependent(wdm.MassFunctionWDM):
+        @cached_quantity
+        def fsigma(self):
+            return super().fsigma * (1 + self.wdm_mass)
+
+    kwargs = {"transfer_model": "EH", "alter_model": "Schneider12_vCDM", "Mmin": 9, "Mmax": 15}
+    updated = MassDependent(wdm_mass=1.0, **kwargs)
+    assert np.all(updated.dndm > 0)
+    updated.update(wdm_mass=3.0)
+    # Tolerance: the same calculation; floating-point only.
+    np.testing.assert_allclose(updated.dndm, MassDependent(wdm_mass=3.0, **kwargs).dndm, rtol=1e-12)
+
+
+@pytest.mark.parametrize("alter", ["Schneider12_vCDM", "Lovell14"])
+@pytest.mark.parametrize("mmax", [13, 18])
+def test_cdm_relative_recalibration_of_cumulative_hmf(alter: str, mmax: float) -> None:
+    """``ngtm`` and ``rho_gtm`` integrate the recalibrated CDM HMF up to 1e18.
+
+    For ``Mmax=13`` they need the extension of the mass range, and for ``Mmax=18`` they
+    do not.
+    """
+    common = {"transfer_model": "EH", "Mmin": 9, "dlog10m": 0.01}
+    warm = wdm.MassFunctionWDM(alter_model=alter, Mmax=mmax, **common)
+    cdm = MassFunction(Mmax=18, **common)
+    recalibrated = getattr(wdm, alter)(m=cdm.m, dndm0=cdm.dndm, wdm=warm.wdm).dndm_alter()
+    for quantity, weight in [("ngtm", cdm.m), ("rho_gtm", cdm.m**2)]:
+        integral = np.array(
+            [trapezoid((recalibrated * weight)[i:], np.log(cdm.m[i:])) for i in (0, 100, 300)]
+        )
+        # Tolerance: the trapezoidal rule at this resolution.
+        np.testing.assert_allclose(getattr(warm, quantity)[[0, 100, 300]], integral, rtol=2e-3)
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        {"transfer_model": "CAMB", "transfer_params": {"extrapolate_with_eh": True}},
+        {"transfer_model": "EH", "growth_model": "CambGrowth"},
+    ],
+)
+def test_cdm_relative_recalibration_runs_camb_once(
+    monkeypatch: pytest.MonkeyPatch, params: dict[str, Any]
+) -> None:
+    """The CDM and WDM mass functions share one CAMB run, at every z and WDM mass."""
+    camb = pytest.importorskip("camb")
+    run_camb = camb.get_transfer_functions
+    runs = []
+
+    def counted(*args: Any, **kwargs: Any) -> Any:
+        runs.append(1)
+        return run_camb(*args, **kwargs)
+
+    monkeypatch.setattr(camb, "get_transfer_functions", counted)
+    warm = wdm.MassFunctionWDM(alter_model="Schneider12_vCDM", **params)
+    for z, mx in [(0, 3.0), (1, 3.0), (1, 1.0)]:
+        warm.update(z=z, wdm_mass=mx)
+        assert np.all(warm.dndm > 0)
+        assert np.all(warm.power > 0)
+    assert len(runs) == 1
 
 
 @pytest.mark.parametrize("model", MODELS)

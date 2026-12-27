@@ -7,7 +7,7 @@ functionality of :mod:`hmf` in an easy-to-use way.
 
 import copy
 import warnings
-from typing import Any, override
+from typing import Any, Self, override
 
 import numpy as np
 from scipy.interpolate import InterpolatedUnivariateSpline as Spline
@@ -19,7 +19,7 @@ from .._internals._cache import (
     hidden_loc,
     parameter,
 )
-from .._internals._framework import get_mdl
+from .._internals._framework import Component, get_mdl
 from ..density_field import transfer
 from ..density_field import transfer_models as tm
 from ..density_field.filters import BaseFilter, SharpKEllipsoid, TopHat
@@ -763,6 +763,18 @@ class MassFunction(transfer.Transfer):
         # Since ngtm may have been extended, we cut it back
         return ngtm[:size]
 
+    def _copy_framework(self, *shared: Component) -> Self:
+        """A deep copy of this framework that can be made while evaluating a quantity.
+
+        Any components in ``shared`` are not copied, but used by both frameworks.
+        """
+        new = copy.deepcopy(self, {id(component): component for component in shared})
+        # Forget any quantities that were mid-evaluation on self when copied
+        # (e.g. ngtm): they will never finish on the copy.
+        for name in list(getattr(new, hidden_loc(new, "active_q"))):
+            _clear_quantity_index(new, name)
+        return new
+
     def _gtm_extension_dndm(self):
         """Masses and ``dndm`` above the top of ``m``, up to 1e18, for :meth:`_gtm`.
 
@@ -775,12 +787,7 @@ class MassFunction(transfer.Transfer):
         """
         ext = self.__dict__.get("_gtm_extension_framework")
         if ext is None:
-            ext = copy.deepcopy(self)
-            # Forget any quantities that were mid-evaluation on self when copied
-            # (e.g. ngtm): they will never finish on the copy.
-            for name in list(getattr(ext, hidden_loc(ext, "active_q"))):
-                _clear_quantity_index(ext, name)
-            self._gtm_extension_framework = ext
+            ext = self._gtm_extension_framework = self._copy_framework()
 
         params = {
             name: getattr(self, name)
