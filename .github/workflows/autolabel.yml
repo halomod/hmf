@@ -22,4 +22,4 @@ jobs:
       contents: read
       pull-requests: write
     steps:
-      - uses: release-drafter/release-drafter/autolabeler@v7.11.0
+      - uses: release-drafter/release-drafter/autolabeler@v8.1.0
